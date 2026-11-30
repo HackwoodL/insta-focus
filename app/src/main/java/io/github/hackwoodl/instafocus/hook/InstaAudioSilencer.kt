@@ -25,7 +25,7 @@ class InstaAudioSilencer {
     @Volatile var muted: Boolean = false
         private set
 
-    private val audioTracks = WeakHashMap<AudioTrack, Float>()
+    private val trackLedger = TrackVolumeLedger<AudioTrack>()
     private val mediaPlayers = WeakHashMap<MediaPlayer, Pair<Float, Float>>()
     private val applyingSelf = ThreadLocal<Boolean>()
     @Volatile private var lastEnforceMono = 0L
@@ -56,7 +56,7 @@ class InstaAudioSilencer {
             XposedBridge.hookAllConstructors(AudioTrack::class.java, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val t = param.thisObject as? AudioTrack ?: return
-                    synchronized(audioTracks) { audioTracks.putIfAbsent(t, 1f) }
+                    trackLedger.ensureTracked(t, 1f)
                     if (muted) applyTrackVolume(t, 0f)
                 }
             })
@@ -65,7 +65,7 @@ class InstaAudioSilencer {
                 XposedBridge.hookAllMethods(AudioTrack.Builder::class.java, "build", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val t = param.result as? AudioTrack ?: return
-                        synchronized(audioTracks) { audioTracks.putIfAbsent(t, 1f) }
+                        trackLedger.ensureTracked(t, 1f)
                         if (muted) applyTrackVolume(t, 0f)
                     }
                 })
@@ -74,7 +74,7 @@ class InstaAudioSilencer {
             XposedBridge.hookAllMethods(AudioTrack::class.java, "play", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val t = param.thisObject as? AudioTrack ?: return
-                    synchronized(audioTracks) { audioTracks.putIfAbsent(t, 1f) }
+                    trackLedger.ensureTracked(t, 1f)
                     if (muted) applyTrackVolume(t, 0f)
                 }
 
@@ -87,29 +87,48 @@ class InstaAudioSilencer {
             XposedBridge.hookAllMethods(AudioTrack::class.java, "release", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val t = param.thisObject as? AudioTrack ?: return
-                    synchronized(audioTracks) { audioTracks.remove(t) }
+                    trackLedger.remove(t)
                 }
             })
 
-            for (m in listOf("setVolume", "setStereoVolume")) {
-                try {
-                    XposedBridge.hookAllMethods(AudioTrack::class.java, m, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (applyingSelf.get() == true) return
-                            val t = param.thisObject as? AudioTrack ?: return
-                            val args = param.args ?: return
-                            val hostVol = extractMaxFloatVolume(args)
-                            if (hostVol != null) {
-                                synchronized(audioTracks) { audioTracks[t] = hostVol }
-                            }
-                            if (!muted) return
-                            for (i in args.indices) {
-                                if (args[i] is Float) args[i] = 0f
-                            }
+            // AOSP AudioTrack#setVolume(float) 内部直接委托给 setStereoVolume(gain, gain)；
+            // 静音态改写参数为 0f 后必须通过嵌套深度守卫屏蔽内部 setStereoVolume(0f, 0f) 对原目标音量的覆写。
+            try {
+                XposedBridge.hookAllMethods(AudioTrack::class.java, "setVolume", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (applyingSelf.get() == true) return
+                        val t = param.thisObject as? AudioTrack ?: return
+                        val args = param.args ?: return
+                        param.setObjectExtra(EXTRA_TRACKED_SET_VOLUME, true)
+                        trackLedger.onSetVolumeEnter(t, extractMaxFloatVolume(args))
+                        if (!muted) return
+                        for (i in args.indices) {
+                            if (args[i] is Float) args[i] = 0f
                         }
-                    })
-                } catch (_: Throwable) {}
-            }
+                    }
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.getObjectExtra(EXTRA_TRACKED_SET_VOLUME) == true) {
+                            trackLedger.onSetVolumeExit()
+                        }
+                    }
+                })
+            } catch (_: Throwable) {}
+
+            try {
+                XposedBridge.hookAllMethods(AudioTrack::class.java, "setStereoVolume", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (applyingSelf.get() == true) return
+                        val t = param.thisObject as? AudioTrack ?: return
+                        val args = param.args ?: return
+                        trackLedger.onSetStereoVolume(t, extractMaxFloatVolume(args))
+                        if (!muted) return
+                        for (i in args.indices) {
+                            if (args[i] is Float) args[i] = 0f
+                        }
+                    }
+                })
+            } catch (_: Throwable) {}
             XLog.i("已挂 AudioTrack 静音钩子（覆盖 ExoPlayer / HeroPlayer 主进程音轨，保留原音轨意图音量）")
         } catch (t: Throwable) {
             XLog.e("挂载 AudioTrack Hook 失败", t)
@@ -242,11 +261,7 @@ class InstaAudioSilencer {
         return found
     }
 
-    private fun snapshotTracks(): List<Pair<AudioTrack, Float>> = try {
-        synchronized(audioTracks) { audioTracks.entries.map { it.key to it.value } }
-    } catch (_: Throwable) {
-        emptyList()
-    }
+    private fun snapshotTracks(): List<Pair<AudioTrack, Float>> = trackLedger.snapshot()
 
     private fun snapshotPlayers(): List<Pair<MediaPlayer, Pair<Float, Float>>> = try {
         synchronized(mediaPlayers) { mediaPlayers.entries.map { it.key to it.value } }
@@ -256,5 +271,50 @@ class InstaAudioSilencer {
 
     companion object {
         private const val ENFORCE_THROTTLE_MS = 600L
+        private const val EXTRA_TRACKED_SET_VOLUME = "instafocus_tracked_set_volume"
+    }
+}
+
+/**
+ * 纯 Kotlin 音轨意图音量账本（支持 JVM 单元测试）：
+ * - 记录宿主最后一次设置的真实目标音量，避免恢复声音时把原本静音自动播放（0f）的视频误恢复为 1f；
+ * - 防御 AOSP AudioTrack#setVolume(0f) 内部链式调用 setStereoVolume(0f, 0f) 时覆写宿主原始非零音量。
+ */
+internal class TrackVolumeLedger<K : Any> {
+
+    private val intendedVolumes = WeakHashMap<K, Float>()
+    private val setVolumeDepth = ThreadLocal<Int>()
+
+    fun ensureTracked(key: K, defaultVolume: Float = 1f) {
+        synchronized(intendedVolumes) { intendedVolumes.putIfAbsent(key, defaultVolume) }
+    }
+
+    fun remove(key: K) {
+        synchronized(intendedVolumes) { intendedVolumes.remove(key) }
+    }
+
+    fun onSetVolumeEnter(key: K, hostVolume: Float?) {
+        setVolumeDepth.set((setVolumeDepth.get() ?: 0) + 1)
+        if (hostVolume != null) {
+            synchronized(intendedVolumes) { intendedVolumes[key] = hostVolume }
+        }
+    }
+
+    fun onSetVolumeExit() {
+        val next = ((setVolumeDepth.get() ?: 1) - 1).coerceAtLeast(0)
+        setVolumeDepth.set(next)
+    }
+
+    fun onSetStereoVolume(key: K, hostVolume: Float?) {
+        if ((setVolumeDepth.get() ?: 0) > 0) return
+        if (hostVolume != null) {
+            synchronized(intendedVolumes) { intendedVolumes[key] = hostVolume }
+        }
+    }
+
+    fun snapshot(): List<Pair<K, Float>> = try {
+        synchronized(intendedVolumes) { intendedVolumes.entries.map { it.key to it.value } }
+    } catch (_: Throwable) {
+        emptyList()
     }
 }

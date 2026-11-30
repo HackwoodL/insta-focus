@@ -9,8 +9,10 @@ import io.github.hackwoodl.instafocus.core.model.GateDecision
 import io.github.hackwoodl.instafocus.core.model.ModuleConfig
 import io.github.hackwoodl.instafocus.core.model.TimerSnapshot
 import io.github.hackwoodl.instafocus.hook.InstaFeedGuard
+import io.github.hackwoodl.instafocus.hook.TrackVolumeLedger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Calendar
@@ -474,6 +476,64 @@ class InstaFocusEngineTest {
         assertFalse(InstaFeedGuard.isSwipeInTransition(-1.0f))
         assertFalse(InstaFeedGuard.isSwipeInTransition(1.05f))
         assertFalse(InstaFeedGuard.isSwipeInTransition(Float.NaN))
+    }
+
+    @Test
+    fun swipeSettleScheduleKeeps460msCheckAndCapsSlowSpringRetries() {
+        // After 180ms (index 0): ALWAYS schedule the 460ms (+280ms) check while foreground,
+        // even if frame jank delayed spring movement so pos is still 0f or 1f
+        assertEquals(280L, InstaFeedGuard.nextSwipeSettleDelayMs(0, 0.0f, isForeground = true))
+        assertEquals(280L, InstaFeedGuard.nextSwipeSettleDelayMs(0, 1.0f, isForeground = true))
+        assertEquals(280L, InstaFeedGuard.nextSwipeSettleDelayMs(0, 0.5f, isForeground = true))
+        assertEquals(280L, InstaFeedGuard.nextSwipeSettleDelayMs(0, null, isForeground = true))
+        assertNull(InstaFeedGuard.nextSwipeSettleDelayMs(0, 0.5f, isForeground = false))
+
+        // After 460ms (index 1): zero polling when settled, +250ms when still mid-flight
+        assertNull(InstaFeedGuard.nextSwipeSettleDelayMs(1, 0.0f, isForeground = true))
+        assertNull(InstaFeedGuard.nextSwipeSettleDelayMs(1, 1.0f, isForeground = true))
+        assertNull(InstaFeedGuard.nextSwipeSettleDelayMs(1, null, isForeground = true))
+        assertEquals(250L, InstaFeedGuard.nextSwipeSettleDelayMs(1, 0.45f, isForeground = true))
+
+        // After 710ms (index 2): up to 1 more +250ms check if still mid-flight, else stop
+        assertEquals(250L, InstaFeedGuard.nextSwipeSettleDelayMs(2, -0.05f, isForeground = true))
+        assertNull(InstaFeedGuard.nextSwipeSettleDelayMs(2, 0.0f, isForeground = true))
+
+        // After 960ms (index 3): hard cap reached, never polls indefinitely
+        assertNull(InstaFeedGuard.nextSwipeSettleDelayMs(3, 0.5f, isForeground = true))
+    }
+
+    @Test
+    fun audioTrackVolumeLedgerPreservesIntendedVolumeAcrossNestedSetStereoVolume() {
+        val ledger = TrackVolumeLedger<Any>()
+        val loudTrack = Any()
+        val silentAutoplayTrack = Any()
+        val stereoDirectTrack = Any()
+
+        ledger.ensureTracked(loudTrack, 1f)
+        ledger.ensureTracked(silentAutoplayTrack, 1f)
+        ledger.ensureTracked(stereoDirectTrack, 1f)
+
+        // Simulate AOSP AudioTrack#setVolume(0.85f) rewritten to 0f while muted,
+        // which internally calls setStereoVolume(0f, 0f) before setVolume exits.
+        ledger.onSetVolumeEnter(loudTrack, 0.85f)
+        ledger.onSetStereoVolume(loudTrack, 0f)
+        ledger.onSetVolumeExit()
+
+        // Simulate host explicitly muting a silent autoplay track to 0f.
+        ledger.onSetVolumeEnter(silentAutoplayTrack, 0f)
+        ledger.onSetStereoVolume(silentAutoplayTrack, 0f)
+        ledger.onSetVolumeExit()
+
+        // Simulate direct host call to deprecated setStereoVolume(0.6f, 0.6f) while muted.
+        ledger.onSetStereoVolume(stereoDirectTrack, 0.6f)
+
+        val map = ledger.snapshot().toMap()
+        assertEquals(0.85f, map[loudTrack]!!, 0.0001f)
+        assertEquals(0f, map[silentAutoplayTrack]!!, 0.0001f)
+        assertEquals(0.6f, map[stereoDirectTrack]!!, 0.0001f)
+
+        ledger.remove(loudTrack)
+        assertFalse(ledger.snapshot().any { it.first === loudTrack })
     }
 
     @Test

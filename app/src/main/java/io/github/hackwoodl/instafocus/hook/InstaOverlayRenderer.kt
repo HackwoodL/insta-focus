@@ -490,7 +490,7 @@ class InstaOverlayRenderer(
             if (surface == InstaFeedMatcher.FeedSurface.EXPLORE_FEED || surface == InstaFeedMatcher.FeedSurface.HOME_FEED) {
                 val topBar = findTopProtectedBar(root, surface)
                 if (topBar != null && topBar !== overlay) {
-                    restoreScrolledTopBarIfNeeded(topBar)
+                    restoreScrolledTopBarChainIfNeeded(topBar, host)
                     if (isDescendantOf(topBar, host)) {
                         var directChild: View = topBar
                         while (directChild.parent is View && directChild.parent !== host) {
@@ -503,6 +503,9 @@ class InstaOverlayRenderer(
                     }
                 }
             }
+
+            // LinearLayout 的子视图索引即从上到下的排布顺序，绝不可调用 bringToFront() 将顶栏挪到遮罩下方
+            if (host is LinearLayout) return
 
             if (protectedDirectChild != null) {
                 val alreadyOrdered = count >= 2 &&
@@ -518,6 +521,26 @@ class InstaOverlayRenderer(
                 }
             }
         } catch (_: Throwable) {}
+    }
+
+    private fun restoreScrolledTopBarChainIfNeeded(topBar: View, host: ViewGroup) {
+        restoreScrolledTopBarIfNeeded(topBar)
+        var cur: View? = topBar.parent as? View
+        var guard = 0
+        while (cur != null && cur !== host && guard < 3) {
+            val idName = try {
+                if (cur.id != View.NO_ID) cur.resources.getResourceEntryName(cur.id).lowercase() else ""
+            } catch (_: Throwable) {
+                ""
+            }
+            if (idName.contains("action_bar") || idName.contains("explore_action_bar")) {
+                restoreScrolledTopBarIfNeeded(cur)
+            } else {
+                break
+            }
+            cur = cur.parent as? View
+            guard++
+        }
     }
 
     private fun restoreScrolledTopBarIfNeeded(bar: View) {

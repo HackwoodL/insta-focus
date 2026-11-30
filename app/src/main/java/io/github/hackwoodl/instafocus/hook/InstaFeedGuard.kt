@@ -62,7 +62,7 @@ class InstaFeedGuard(
     @Volatile private var activeBlockedSurface: InstaFeedMatcher.FeedSurface? = null
     @Volatile private var scheduledForBrowseUntil = 0L
     @Volatile private var lastAppliedConfigVersion = -1L
-    @Volatile private var swipeSettleFollowUps = 0
+    @Volatile private var swipeSettleCheckIndex = 0
 
     private val overlayRenderer: InstaOverlayRenderer by lazy {
         InstaOverlayRenderer(
@@ -81,28 +81,20 @@ class InstaFeedGuard(
         override fun run() {
             val act = mainActivityRef?.get()
             syncForegroundSurfaceAndAudio(act, forceAudio = true)
-            if (!isMainActivityForeground) {
-                swipeSettleFollowUps = 0
-                return
-            }
+            val completedIndex = swipeSettleCheckIndex
             val pos = swipeContainerRef?.get()
                 ?.takeIf { it.isAttachedToWindow }
                 ?.let { readSwipePosition(it) }
-            if (pos == null) {
-                if (swipeSettleFollowUps == 0) {
-                    swipeSettleFollowUps = MAX_SWIPE_SETTLE_FOLLOW_UPS
-                    mainHandler.postDelayed(this, SWIPE_SETTLE_SECOND_DELAY_MS)
-                } else {
-                    swipeSettleFollowUps = 0
-                }
-                return
-            }
-            if (isSwipeInTransition(pos) && swipeSettleFollowUps < MAX_SWIPE_SETTLE_FOLLOW_UPS) {
-                val delayMs = if (swipeSettleFollowUps == 0) SWIPE_SETTLE_SECOND_DELAY_MS else SWIPE_SETTLE_EXTRA_DELAY_MS
-                swipeSettleFollowUps++
-                mainHandler.postDelayed(this, delayMs)
+            val nextDelay = nextSwipeSettleDelayMs(
+                completedCheckIndex = completedIndex,
+                position = pos,
+                isForeground = isMainActivityForeground
+            )
+            if (nextDelay != null) {
+                swipeSettleCheckIndex = completedIndex + 1
+                mainHandler.postDelayed(this, nextDelay)
             } else {
-                swipeSettleFollowUps = 0
+                swipeSettleCheckIndex = 0
             }
         }
     }
@@ -201,7 +193,7 @@ class InstaFeedGuard(
                         isMainActivityForeground = isMain
                         if (!isMain) {
                             mainHandler.removeCallbacks(swipeSettleSyncRunnable)
-                            swipeSettleFollowUps = 0
+                            swipeSettleCheckIndex = 0
                             activeBlockedSurface = null
                             audioSilencer.setMuted(false, force = true)
                             overlayRenderer.removeFloatingPill()
@@ -295,7 +287,7 @@ class InstaFeedGuard(
         }
         if (scheduleSettle) {
             mainHandler.removeCallbacks(swipeSettleSyncRunnable)
-            swipeSettleFollowUps = 0
+            swipeSettleCheckIndex = 0
             mainHandler.postDelayed(swipeSettleSyncRunnable, SWIPE_SETTLE_FIRST_DELAY_MS)
         }
     }
@@ -515,7 +507,7 @@ class InstaFeedGuard(
                 } catch (_: Throwable) {}
                 val visibleCenter = isResume && isFragmentTrulyVisibleOnCenterPanel(fragment) && isSwipeOnCenterPanel(hostActivity)
                 if (visibleCenter) {
-                    activeBlockedSurface = resolveForegroundSurface(hostActivity) ?: match.surface
+                    activeBlockedSurface = resolveForegroundSurface(hostActivity)
                 }
                 attachKeeper(root, match.surface)
                 applyDecisionToRoot(
@@ -1201,17 +1193,31 @@ class InstaFeedGuard(
 
     private fun findTopProtectedBar(root: ViewGroup, surface: InstaFeedMatcher.FeedSurface): View? {
         if (surface == InstaFeedMatcher.FeedSurface.REELS_TAB) return null
-        findTopBarInSubtree(root, surface, depth = 0, maxDepth = TOP_BAR_ROOT_MAX_DEPTH, requireShown = false)
-            ?.let { return it }
+        val rootHit = findTopBarInSubtree(
+            v = root,
+            surface = surface,
+            depth = 0,
+            maxDepth = TOP_BAR_ROOT_MAX_DEPTH,
+            requireShown = false,
+            maxBottomScreenY = null
+        )
+        if (rootHit != null && rootHit.height > 0) {
+            return rootHit
+        }
         val decor = try { mainActivityRef?.get()?.window?.decorView as? ViewGroup } catch (_: Throwable) { null }
-            ?: return null
-        val screenH = decor.resources.displayMetrics.heightPixels
-        val found = findTopBarInSubtree(decor, surface, depth = 0, maxDepth = TOP_BAR_DECOR_MAX_DEPTH, requireShown = true)
-            ?: return null
-        if (found.visibility != View.VISIBLE || found.height <= 0) return null
-        val loc = IntArray(2)
-        found.getLocationOnScreen(loc)
-        return if (loc[1] + found.height <= screenH / 3) found else null
+        if (decor != null) {
+            val screenH = decor.resources.displayMetrics.heightPixels
+            val decorHit = findTopBarInSubtree(
+                v = decor,
+                surface = surface,
+                depth = 0,
+                maxDepth = TOP_BAR_DECOR_MAX_DEPTH,
+                requireShown = true,
+                maxBottomScreenY = screenH / 3
+            )
+            if (decorHit != null) return decorHit
+        }
+        return rootHit
     }
 
     private fun findTopBarInSubtree(
@@ -1219,7 +1225,8 @@ class InstaFeedGuard(
         surface: InstaFeedMatcher.FeedSurface,
         depth: Int,
         maxDepth: Int,
-        requireShown: Boolean
+        requireShown: Boolean,
+        maxBottomScreenY: Int?
     ): View? {
         if (depth > maxDepth || v.tag == HookAnchors.OVERLAY_TAG) return null
         if ((requireShown || depth > 0) && v.visibility != View.VISIBLE) return null
@@ -1241,20 +1248,19 @@ class InstaFeedGuard(
             }
             InstaFeedMatcher.FeedSurface.REELS_TAB -> false
         }
-        if (directMatch && v.visibility == View.VISIBLE && (!requireShown || v.isShown)) {
+        if (directMatch && isValidTopBarCandidate(v, requireShown, maxBottomScreenY)) {
             return v
         }
         if (v is ViewGroup) {
             for (i in 0 until v.childCount) {
                 val c = v.getChildAt(i) ?: continue
-                val hit = findTopBarInSubtree(c, surface, depth + 1, maxDepth, requireShown)
+                val hit = findTopBarInSubtree(c, surface, depth + 1, maxDepth, requireShown, maxBottomScreenY)
                 if (hit != null) return hit
             }
         }
         if (surface == InstaFeedMatcher.FeedSurface.EXPLORE_FEED &&
             idName == "action_bar_container" &&
-            v.visibility == View.VISIBLE &&
-            (!requireShown || v.isShown) &&
+            isValidTopBarCandidate(v, requireShown, maxBottomScreenY) &&
             containsExploreSearchInput(v, 0)
         ) {
             return v
@@ -1262,8 +1268,20 @@ class InstaFeedGuard(
         return null
     }
 
+    private fun isValidTopBarCandidate(v: View, requireShown: Boolean, maxBottomScreenY: Int?): Boolean {
+        if (v.visibility != View.VISIBLE) return false
+        if (requireShown && (!v.isShown || v.height <= 0)) return false
+        if (maxBottomScreenY != null) {
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            if (loc[1] + v.height > maxBottomScreenY) return false
+        }
+        return true
+    }
+
     private fun containsExploreSearchInput(v: View, depth: Int): Boolean {
         if (depth > 6 || v.tag == HookAnchors.OVERLAY_TAG) return false
+        if (v.visibility != View.VISIBLE) return false
         val idName = entryNameOf(v)?.lowercase().orEmpty()
         val clsName = v.javaClass.name
         if (clsName == HookAnchors.SEARCH_EDIT_TEXT_CLASS ||
@@ -1442,8 +1460,8 @@ class InstaFeedGuard(
         private const val SWIPE_SETTLE_FIRST_DELAY_MS = 180L
         private const val SWIPE_SETTLE_SECOND_DELAY_MS = 280L
         private const val SWIPE_SETTLE_EXTRA_DELAY_MS = 250L
-        // 180ms 首次检查 + 460ms 二次检查 + 最多 2 次 250ms 慢速回弹补检，静止后零轮询
-        private const val MAX_SWIPE_SETTLE_FOLLOW_UPS = 3
+        // 180ms + 460ms 两次保底检查 + 最多 2 次 250ms 慢速回弹补检（710ms / 960ms），静止后零轮询
+        private const val MAX_SWIPE_SETTLE_EXTRA_RETRIES = 2
         private const val TOP_BAR_ROOT_MAX_DEPTH = 8
         private const val TOP_BAR_DECOR_MAX_DEPTH = 12
 
@@ -1451,6 +1469,22 @@ class InstaFeedGuard(
             if (position.isNaN()) return false
             val mag = abs(position)
             return mag in SWIPE_TRANSITION_MIN..SWIPE_TRANSITION_MAX
+        }
+
+        internal fun nextSwipeSettleDelayMs(
+            completedCheckIndex: Int,
+            position: Float?,
+            isForeground: Boolean
+        ): Long? {
+            if (!isForeground) return null
+            if (completedCheckIndex <= 0) return SWIPE_SETTLE_SECOND_DELAY_MS
+            if (completedCheckIndex <= MAX_SWIPE_SETTLE_EXTRA_RETRIES &&
+                position != null &&
+                isSwipeInTransition(position)
+            ) {
+                return SWIPE_SETTLE_EXTRA_DELAY_MS
+            }
+            return null
         }
     }
 }
