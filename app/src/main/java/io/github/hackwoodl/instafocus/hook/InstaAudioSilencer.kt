@@ -1,5 +1,6 @@
 package io.github.hackwoodl.instafocus.hook
 
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.os.Build
@@ -8,29 +9,32 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import io.github.hackwoodl.instafocus.XLog
-import java.util.Collections
 import java.util.WeakHashMap
 
 /**
- * Instagram 焦点门控静音引擎（主进程纯客户端音量控制）：
- * 1. android.media.AudioTrack（覆写 HeroPlayer / ExoPlayer DefaultAudioSink 在主进程内的全部音轨，含 AudioTrack.Builder.build()）
- * 2. android.media.MediaPlayer（覆盖 Reels 环境音 / 预览等辅助播放器，含 release 释放态清理）
+ * Instagram 焦点门控静音引擎（主进程纯客户端音量与焦点控制）：
+ * 1. android.media.AudioTrack（覆盖 HeroPlayer / ExoPlayer DefaultAudioSink 在主进程内的全部音轨，含 AudioTrack.Builder.build()）；
+ * 2. android.media.MediaPlayer（覆盖 Reels 环境音 / 预览等辅助播放器，含 release 释放态清理）；
+ * 3. android.media.AudioManager#requestAudioFocus（屏蔽态下拒绝隐藏视频抢占音频焦点，避免后台打断音乐或播客 App）。
  *
- * 仅在 InstagramMainActivity 处于被屏蔽的首页 / Reels / Explore 前台焦点且屏蔽生效时将音量置 0；
- * 点开 DM 私信视频、搜索结果视频、个人主页或单条帖子/Reels 详情页时立即解除静音恢复 1f。
+ * 精确记录宿主为每条音轨设置的原始目标音量：
+ * - 切入 DM 私信视频、搜索结果视频、个人主页或单条帖子/Reels 详情页时仅按各音轨原始目标音量恢复，
+ *   绝不会把首页原本静音自动播放（0f）的背景视频误恢复为 1f 造成漏音。
  */
 class InstaAudioSilencer {
 
     @Volatile var muted: Boolean = false
         private set
 
-    private val audioTracks = Collections.newSetFromMap(WeakHashMap<AudioTrack, Boolean>())
-    private val mediaPlayers = Collections.newSetFromMap(WeakHashMap<MediaPlayer, Boolean>())
+    private val audioTracks = WeakHashMap<AudioTrack, Float>()
+    private val mediaPlayers = WeakHashMap<MediaPlayer, Pair<Float, Float>>()
+    private val applyingSelf = ThreadLocal<Boolean>()
     @Volatile private var lastEnforceMono = 0L
 
     fun install() {
         installAudioTrackHooks()
         installMediaPlayerHooks()
+        installAudioFocusHooks()
     }
 
     fun setMuted(mute: Boolean, force: Boolean = false) {
@@ -53,7 +57,7 @@ class InstaAudioSilencer {
             XposedBridge.hookAllConstructors(AudioTrack::class.java, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val t = param.thisObject as? AudioTrack ?: return
-                    synchronized(audioTracks) { audioTracks.add(t) }
+                    synchronized(audioTracks) { audioTracks.putIfAbsent(t, 1f) }
                     if (muted) applyTrackVolume(t, 0f)
                 }
             })
@@ -63,7 +67,7 @@ class InstaAudioSilencer {
                     XposedBridge.hookAllMethods(AudioTrack.Builder::class.java, "build", object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             val t = param.result as? AudioTrack ?: return
-                            synchronized(audioTracks) { audioTracks.add(t) }
+                            synchronized(audioTracks) { audioTracks.putIfAbsent(t, 1f) }
                             if (muted) applyTrackVolume(t, 0f)
                         }
                     })
@@ -73,7 +77,7 @@ class InstaAudioSilencer {
             XposedBridge.hookAllMethods(AudioTrack::class.java, "play", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val t = param.thisObject as? AudioTrack ?: return
-                    synchronized(audioTracks) { audioTracks.add(t) }
+                    synchronized(audioTracks) { audioTracks.putIfAbsent(t, 1f) }
                     if (muted) applyTrackVolume(t, 0f)
                 }
 
@@ -94,8 +98,14 @@ class InstaAudioSilencer {
                 try {
                     XposedBridge.hookAllMethods(AudioTrack::class.java, m, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (!muted) return
+                            if (applyingSelf.get() == true) return
+                            val t = param.thisObject as? AudioTrack ?: return
                             val args = param.args ?: return
+                            val hostVol = extractMaxFloatVolume(args)
+                            if (hostVol != null) {
+                                synchronized(audioTracks) { audioTracks[t] = hostVol }
+                            }
+                            if (!muted) return
                             for (i in args.indices) {
                                 if (args[i] is Float) args[i] = 0f
                             }
@@ -103,7 +113,7 @@ class InstaAudioSilencer {
                     })
                 } catch (_: Throwable) {}
             }
-            XLog.i("已挂 AudioTrack 静音钩子（覆盖 ExoPlayer / HeroPlayer 主进程音轨）")
+            XLog.i("已挂 AudioTrack 静音钩子（覆盖 ExoPlayer / HeroPlayer 主进程音轨，保留原音轨意图音量）")
         } catch (t: Throwable) {
             XLog.e("挂载 AudioTrack Hook 失败", t)
         }
@@ -114,8 +124,8 @@ class InstaAudioSilencer {
             XposedBridge.hookAllConstructors(MediaPlayer::class.java, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val mp = param.thisObject as? MediaPlayer ?: return
-                    synchronized(mediaPlayers) { mediaPlayers.add(mp) }
-                    if (muted) applyMediaPlayerVolume(mp, 0f)
+                    synchronized(mediaPlayers) { mediaPlayers.putIfAbsent(mp, 1f to 1f) }
+                    if (muted) applyMediaPlayerVolume(mp, 0f, 0f)
                 }
             })
 
@@ -124,13 +134,13 @@ class InstaAudioSilencer {
                     XposedBridge.hookAllMethods(MediaPlayer::class.java, m, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             val mp = param.thisObject as? MediaPlayer ?: return
-                            synchronized(mediaPlayers) { mediaPlayers.add(mp) }
-                            if (muted) applyMediaPlayerVolume(mp, 0f)
+                            synchronized(mediaPlayers) { mediaPlayers.putIfAbsent(mp, 1f to 1f) }
+                            if (muted) applyMediaPlayerVolume(mp, 0f, 0f)
                         }
 
                         override fun afterHookedMethod(param: MethodHookParam) {
                             val mp = param.thisObject as? MediaPlayer ?: return
-                            if (muted) applyMediaPlayerVolume(mp, 0f)
+                            if (muted) applyMediaPlayerVolume(mp, 0f, 0f)
                         }
                     })
                 } catch (_: Throwable) {}
@@ -138,8 +148,15 @@ class InstaAudioSilencer {
 
             XposedBridge.hookAllMethods(MediaPlayer::class.java, "setVolume", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (!muted) return
+                    if (applyingSelf.get() == true) return
+                    val mp = param.thisObject as? MediaPlayer ?: return
                     val args = param.args ?: return
+                    if (args.size >= 2 && args[0] is Float && args[1] is Float) {
+                        val l = (args[0] as Float).coerceIn(0f, 1f)
+                        val r = (args[1] as Float).coerceIn(0f, 1f)
+                        synchronized(mediaPlayers) { mediaPlayers[mp] = l to r }
+                    }
+                    if (!muted) return
                     for (i in args.indices) {
                         if (args[i] is Float) args[i] = 0f
                     }
@@ -159,17 +176,35 @@ class InstaAudioSilencer {
         }
     }
 
+    private fun installAudioFocusHooks() {
+        try {
+            XposedBridge.hookAllMethods(AudioManager::class.java, "requestAudioFocus", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (muted) {
+                        param.result = AudioManager.AUDIOFOCUS_REQUEST_FAILED
+                    }
+                }
+            })
+            XLog.i("已挂 AudioManager#requestAudioFocus 焦点门控钩子（防隐藏视频打断后台音乐）")
+        } catch (t: Throwable) {
+            XLog.d("挂载 AudioManager 焦点钩子失败（已忽略）: ${t.message}")
+        }
+    }
+
     private fun enforceMuteAll() {
-        snapshotTracks().forEach { applyTrackVolume(it, 0f) }
-        snapshotPlayers().forEach { applyMediaPlayerVolume(it, 0f) }
+        snapshotTracks().forEach { (track, _) -> applyTrackVolume(track, 0f) }
+        snapshotPlayers().forEach { (mp, _) -> applyMediaPlayerVolume(mp, 0f, 0f) }
     }
 
     private fun restoreAll() {
-        snapshotTracks().forEach { applyTrackVolume(it, 1f) }
-        snapshotPlayers().forEach { applyMediaPlayerVolume(it, 1f) }
+        snapshotTracks().forEach { (track, intendedVol) -> applyTrackVolume(track, intendedVol) }
+        snapshotPlayers().forEach { (mp, intendedPair) ->
+            applyMediaPlayerVolume(mp, intendedPair.first, intendedPair.second)
+        }
     }
 
     private fun applyTrackVolume(track: AudioTrack, vol: Float) {
+        applyingSelf.set(true)
         try {
             if (track.state != AudioTrack.STATE_UNINITIALIZED) {
                 var ok = false
@@ -183,23 +218,41 @@ class InstaAudioSilencer {
                     } catch (_: Throwable) {}
                 }
             }
-        } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+        } finally {
+            applyingSelf.set(false)
+        }
     }
 
-    private fun applyMediaPlayerVolume(mp: MediaPlayer, vol: Float) {
+    private fun applyMediaPlayerVolume(mp: MediaPlayer, left: Float, right: Float) {
+        applyingSelf.set(true)
         try {
-            mp.setVolume(vol, vol)
-        } catch (_: Throwable) {}
+            mp.setVolume(left, right)
+        } catch (_: Throwable) {
+        } finally {
+            applyingSelf.set(false)
+        }
     }
 
-    private fun snapshotTracks(): List<AudioTrack> = try {
-        synchronized(audioTracks) { audioTracks.toList() }
+    private fun extractMaxFloatVolume(args: Array<Any?>): Float? {
+        var found: Float? = null
+        for (a in args) {
+            if (a is Float && !a.isNaN()) {
+                val c = a.coerceIn(0f, 1f)
+                found = if (found == null) c else maxOf(found, c)
+            }
+        }
+        return found
+    }
+
+    private fun snapshotTracks(): List<Pair<AudioTrack, Float>> = try {
+        synchronized(audioTracks) { audioTracks.entries.map { it.key to it.value } }
     } catch (_: Throwable) {
         emptyList()
     }
 
-    private fun snapshotPlayers(): List<MediaPlayer> = try {
-        synchronized(mediaPlayers) { mediaPlayers.toList() }
+    private fun snapshotPlayers(): List<Pair<MediaPlayer, Pair<Float, Float>>> = try {
+        synchronized(mediaPlayers) { mediaPlayers.entries.map { it.key to it.value } }
     } catch (_: Throwable) {
         emptyList()
     }

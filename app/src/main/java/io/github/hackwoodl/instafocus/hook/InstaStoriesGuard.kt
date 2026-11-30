@@ -6,45 +6,57 @@ import io.github.hackwoodl.instafocus.core.model.ModuleConfig
 
 /**
  * Instagram 首页顶部 Stories 快拍栏可选屏蔽守卫（默认关闭）：
- * - 基于 v457 实装 APK 逆向验证的 @id/reels_tray_container / @id/stories_tray_notch / @id/stories_tray_separator 节点；
- * - 当开启「屏蔽首页顶部 Stories 快拍栏」时，在首页 Feed RecyclerView 内将包含 Stories 快拍栏的条目高度折叠为 0 并设为 GONE，
- *   避免 RecyclerView 顶部留下空白缝隙；关闭开关或暂停模块后立即按原高度热恢复。
+ * - 基于 v457 真实解包布局（layout_main_feed_rv）：
+ *   IgFrameLayout -> StickyHeaderListView(@id/sticky_header_list) -> SwipeRefreshLayout -> RefreshableNestedScrollingParent -> MainFeedRecyclerView；
+ * - 精准定位最内层 MainFeedRecyclerView（绝不误停在外层 StickyHeaderListView 上导致整页 Feed 被折叠），
+ *   使用无侵入 addOnLayoutChangeListener（绝不覆盖宿主原有 OnHierarchyChangeListener），并做好 ViewHolder 复用还原；
+ * - 同时处理 @id/action_bar_LinearLayout 内可能出现的悬浮快拍栏 @id/overlay_stories_tray_container；
+ * - 当关闭开关且本页未曾隐藏过快拍栏时直接 O(1) 早退，避免滚动期间高频遍历视图树。
  */
 class InstaStoriesGuard {
 
     fun syncForFeedRoot(root: ViewGroup, config: ModuleConfig) {
         val shouldHide = config.masterEnabled && config.hideStoriesTray
+        val wasActive = root.getTag(HookAnchors.KEY_STORIES_ACTIVE) == true
+        if (!shouldHide && !wasActive) return
+
         val rv = findFeedRecyclerView(root, 0)
         if (rv != null) {
-            attachHierarchyWatcherIfNeeded(rv)
-            for (i in 0 until rv.childCount) {
-                val item = rv.getChildAt(i) ?: continue
-                if (isStoriesTrayItem(item, 0)) {
-                    applyItemHiddenState(item, shouldHide)
-                }
-            }
-            return
+            attachLayoutWatcherIfNeeded(rv)
+            syncRecyclerViewChildren(rv, shouldHide)
+        } else {
+            syncDirectStoriesNode(root, shouldHide, 0)
         }
-        // 兜底：若 Stories 容器不在 RecyclerView 内而是直接挂载在 root 下
-        syncDirectStoriesNode(root, shouldHide, 0)
+        syncOverlayStoriesTray(root, shouldHide, 0)
+
+        try {
+            root.setTag(HookAnchors.KEY_STORIES_ACTIVE, if (shouldHide) true else null)
+        } catch (_: Throwable) {}
     }
 
-    private fun attachHierarchyWatcherIfNeeded(rv: ViewGroup) {
+    private fun attachLayoutWatcherIfNeeded(rv: ViewGroup) {
         if (rv.getTag(HookAnchors.KEY_STORIES_RV_WATCHED) == true) return
         try {
             rv.setTag(HookAnchors.KEY_STORIES_RV_WATCHED, true)
-            rv.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
-                override fun onChildViewAdded(parent: View?, child: View?) {
-                    if (child == null) return
-                    val cfg = HostBridgeClient.config
-                    if (isStoriesTrayItem(child, 0)) {
-                        applyItemHiddenState(child, cfg.masterEnabled && cfg.hideStoriesTray)
-                    }
-                }
-
-                override fun onChildViewRemoved(parent: View?, child: View?) {}
-            })
+            rv.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                val list = v as? ViewGroup ?: return@addOnLayoutChangeListener
+                val cfg = HostBridgeClient.config
+                val shouldHide = cfg.masterEnabled && cfg.hideStoriesTray
+                syncRecyclerViewChildren(list, shouldHide)
+            }
         } catch (_: Throwable) {}
+    }
+
+    private fun syncRecyclerViewChildren(rv: ViewGroup, shouldHide: Boolean) {
+        for (i in 0 until rv.childCount) {
+            val item = rv.getChildAt(i) ?: continue
+            if (isStoriesTrayItem(item, 0)) {
+                applyItemHiddenState(item, shouldHide)
+            } else if (item.getTag(HookAnchors.KEY_STORIES_HIDDEN) == true) {
+                // RecyclerView 复用 ViewHolder 给普通帖子条目时立即还原，防止普通帖子高度为 0
+                applyItemHiddenState(item, false)
+            }
+        }
     }
 
     private fun applyItemHiddenState(item: View, hide: Boolean) {
@@ -78,6 +90,21 @@ class InstaStoriesGuard {
         }
     }
 
+    private fun syncOverlayStoriesTray(v: View, hide: Boolean, depth: Int) {
+        if (depth > 6 || v.tag == HookAnchors.OVERLAY_TAG) return
+        val id = entryNameOf(v)
+        if (id == "overlay_stories_tray_container") {
+            applyItemHiddenState(v, hide)
+            return
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i) ?: continue
+                syncOverlayStoriesTray(c, hide, depth + 1)
+            }
+        }
+    }
+
     private fun syncDirectStoriesNode(v: View, hide: Boolean, depth: Int) {
         if (depth > 8 || v.tag == HookAnchors.OVERLAY_TAG) return
         val id = entryNameOf(v)
@@ -93,14 +120,17 @@ class InstaStoriesGuard {
         }
     }
 
+    /**
+     * 精准查找首页内容列表 RecyclerView（MainFeedRecyclerView / RecyclerView）：
+     * 必须穿透外层 StickyHeaderListView / SwipeRefreshLayout / RefreshableNestedScrollingParent，
+     * 同时排除 Stories 自身内部的横向 @id/reels_tray_container。
+     */
     private fun findFeedRecyclerView(v: View, depth: Int): ViewGroup? {
         if (depth > 8 || v.tag == HookAnchors.OVERLAY_TAG) return null
-        val cn = v.javaClass.name
-        if (v is ViewGroup && (cn.contains("RecyclerView") || entryNameOf(v) == "sticky_header_list")) {
-            // 排除 Stories 自身内部的横向 RecyclerView
-            if (entryNameOf(v) != "reels_tray_container") {
-                return v
-            }
+        val id = entryNameOf(v)
+        if (id == "reels_tray_container") return null
+        if (v is ViewGroup && isRecyclerViewClass(v.javaClass)) {
+            return v
         }
         if (v is ViewGroup) {
             for (i in 0 until v.childCount) {
@@ -110,6 +140,17 @@ class InstaStoriesGuard {
             }
         }
         return null
+    }
+
+    private fun isRecyclerViewClass(cls: Class<*>): Boolean {
+        var cur: Class<*>? = cls
+        var guard = 0
+        while (cur != null && guard < 8) {
+            if (cur.name.contains("RecyclerView")) return true
+            cur = cur.superclass
+            guard++
+        }
+        return false
     }
 
     private fun isStoriesTrayItem(v: View, depth: Int): Boolean {

@@ -69,11 +69,17 @@ object InstaFeedMatcher {
         "DirectInboxFragment",
         "DirectThreadFragment",
         "DirectThreadToggleFragment",
+        "DirectThreadSharedMediaFragment",
+        "DirectThreadSharedPostsFragment",
+        "DirectThreadSharedLinksFragment",
+        "DirectVisualMessageViewerFragment",
+        "DirectVisualReplyFragment",
         "DirectSearchInboxFragment",
         "DirectSearchInboxEditHistoryFragment",
         "DirectSearchInboxSeeAllFragment",
         "DirectClipsPreviewFragment",
         "DirectShareSheetFragment",
+        "SearchFragment",
         "SingleSearchTypeaheadTabFragment",
         "CompositeSerpTabbedFragment",
         "BaseSerpGridFragment",
@@ -91,6 +97,8 @@ object InstaFeedMatcher {
         "SingleMediaFeedFragment",
         "ContextualFeedFragment",
         "DiscoveryChainingFeedFragment",
+        "CommentListBottomsheetFragment",
+        "CommentListBottomsheetComposeFragment",
         "UserDetailFragment",
         "ProfileMediaTabFragment",
         "ClipsProfileTabFragment",
@@ -108,6 +116,11 @@ object InstaFeedMatcher {
     fun isMainHostActivityName(activityClassName: String?): Boolean {
         if (activityClassName.isNullOrBlank()) return false
         return activityClassName in MAIN_HOST_ACTIVITIES
+    }
+
+    fun isShellContainerName(fragmentClassName: String, originalName: String? = null): Boolean {
+        val simpleName = extractSimpleName(originalName, fragmentClassName)
+        return simpleName in SHELL_CONTAINERS
     }
 
     fun isReelsTabModuleName(moduleName: String?): Boolean {
@@ -196,6 +209,7 @@ object InstaFeedMatcher {
         // 类名 / Redex 原名关键词保护（注意排除 MainFeedFragment / ExploreFragment / ClipsTabFragment / ClipsViewerFragment 自身）
         if (simpleLower.contains("directinbox") ||
             simpleLower.contains("directthread") ||
+            simpleLower.contains("directvisual") ||
             simpleLower.contains("directsearch") ||
             simpleLower.contains("typeahead") ||
             simpleLower.contains("serp") ||
@@ -204,6 +218,7 @@ object InstaFeedMatcher {
             simpleLower.contains("userdetail") ||
             simpleLower.contains("singlemediafeed") ||
             simpleLower.contains("contextualfeed") ||
+            simpleLower.contains("commentlist") ||
             simpleLower.contains("reelviewer") ||
             simpleLower.contains("storyviewer") ||
             simpleLower.contains("cameracreation") ||

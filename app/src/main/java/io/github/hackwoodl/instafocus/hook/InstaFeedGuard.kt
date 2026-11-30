@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
@@ -29,14 +30,16 @@ import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 /**
  * Instagram 核心信息流与统一热同步协调守卫：
  * - 单一配置热同步入口：全进程仅此处挂 Activity#onStart / onResume 并调用 HostBridgeClient.refreshConfigIfNeeded()，
  *   同步驱动遮罩、静音、底栏精简、发现页搜索词清理与首页 Stories 屏蔽，杜绝多 Hook 互吞 configVersion；
  * - 精准屏蔽三大被动刷流入口：首页 Feed（MainFeedFragment）、Reels 短视频流（ClipsTabFragment）、发现页瀑布流（ExploreFragment）；
- * - 硬件级保留 Explore 顶部搜索框（ExploreActionBar / SearchEditText）、首页顶部通知与私信栏、以及底部导航栏；
- * - 100% 放行并立即解除静音：主动搜索与搜索结果（Typeahead / SERP）、私信 DM、个人主页、通知、从 DM/搜索/主页打开的单条帖子或 Reels 详情页。
+ * - 硬件级保留 Explore 顶部搜索框（ExploreActionBar / SearchEditText）、首页顶部通知与私信栏（MainFeedActionBar）、以及底部导航栏；
+ * - 结合 SwipeNavigationContainer（左滑 DM / 右滑相机）、MainTabController 与存活 Fragment 状态实时解析前台页面，
+ *   保证从 DM/搜索/ModalActivity 往返切换时静音与恢复 100% 精准无漏音。
  */
 class InstaFeedGuard(
     private val audioSilencer: InstaAudioSilencer,
@@ -46,11 +49,14 @@ class InstaFeedGuard(
 ) {
 
     private val feedRoots = Collections.newSetFromMap(WeakHashMap<ViewGroup, Boolean>())
+    private val trackedFeedFragments = WeakHashMap<Any, InstaFeedMatcher.FeedSurface>()
+    private val trackedExcludedFragments = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val reminderCallbacks = ArrayList<Runnable>()
     private val redexNameCache = ConcurrentHashMap<Class<*>, String>()
 
     @Volatile private var mainActivityRef: WeakReference<Activity>? = null
+    @Volatile private var swipeContainerRef: WeakReference<View>? = null
     @Volatile private var isMainActivityForeground: Boolean = false
     @Volatile private var activeBlockedSurface: InstaFeedMatcher.FeedSurface? = null
     @Volatile private var scheduledForBrowseUntil = 0L
@@ -68,6 +74,10 @@ class InstaFeedGuard(
     }
 
     private val reblackRunnable = Runnable { settleAndRelock(endedEarly = false) }
+
+    private val swipeSettleSyncRunnable = Runnable {
+        syncForegroundSurfaceAndAudio(mainActivityRef?.get(), forceAudio = true)
+    }
 
     private val pillTickerRunnable = object : Runnable {
         override fun run() {
@@ -107,13 +117,14 @@ class InstaFeedGuard(
 
     fun install(classLoader: ClassLoader) {
         installActivityFocusHook()
+        installSwipeNavigationHook(classLoader)
         installFragmentHooks(classLoader)
     }
 
     fun isReelsSurfaceForeground(): Boolean =
         isMainActivityForeground && activeBlockedSurface == InstaFeedMatcher.FeedSurface.REELS_TAB
 
-    /** 由 InstaBottomBarGuard 在底栏 Tab 切换时触发 */
+    /** 由 InstaBottomBarGuard 在 MainTabController#onTabChanged 时触发 */
     fun onBottomTabChanged(kind: BottomTabKind) {
         if (InstaBottomBarMatcher.isAlwaysUnmutedTab(kind)) {
             activeBlockedSurface = null
@@ -123,18 +134,19 @@ class InstaFeedGuard(
         val changed = HostBridgeClient.refreshConfigIfNeeded()
         applyForceLockIfRequested()
         settleIfExpiredUnsettled()
-        when (kind) {
-            BottomTabKind.HOME -> activeBlockedSurface = InstaFeedMatcher.FeedSurface.HOME_FEED
-            BottomTabKind.REELS -> activeBlockedSurface = InstaFeedMatcher.FeedSurface.REELS_TAB
-            // SEARCH Tab 上可能已经压入了 Typeahead / SERP 搜索结果页，不强制覆盖 activeBlockedSurface，交由顶层 Fragment 决定
-            BottomTabKind.SEARCH -> {}
-            else -> {}
-        }
+
+        val act = mainActivityRef?.get()
+        // 立刻基于当前存活 Fragment 与目标 Tab 解析前台页面（Search Tab 上若已打开 SERP/Typeahead 会准确返回 null 放行声音）
+        activeBlockedSurface = resolveForegroundSurface(act, overrideTabKind = kind)
         val needsSync = changed || HostBridgeClient.config.configVersion != lastAppliedConfigVersion
         refreshAllTrackedRoots(forceMuteCheck = true)
         if (needsSync) {
             bottomBarGuard.syncTracked()
             searchBarGuard.syncTracked()
+        }
+        // FragmentTransaction 在 onTabChanged 之后完成 hide/show，下一帧再确认一次前台状态
+        mainHandler.post {
+            syncForegroundSurfaceAndAudio(mainActivityRef?.get(), forceAudio = true)
         }
     }
 
@@ -173,11 +185,14 @@ class InstaFeedGuard(
                         settleIfExpiredUnsettled()
                         bottomBarGuard.syncForActivity(act)
                         searchBarGuard.syncTracked()
+                        // 必须在 refreshAllTrackedRoots 之前恢复 activeBlockedSurface，避免从 ModalActivity 返回 Reels/首页时瞬间漏音
+                        activeBlockedSurface = resolveForegroundSurface(act)
+                        refreshAllTrackedRoots(forceMuteCheck = true)
                         act.window?.decorView?.post {
                             bottomBarGuard.syncForActivity(act)
                             searchBarGuard.syncTracked()
+                            syncForegroundSurfaceAndAudio(act, forceAudio = true)
                         }
-                        refreshAllTrackedRoots(forceMuteCheck = true)
                     } catch (t: Throwable) {
                         XLog.e("Activity#onResume 焦点同步异常（已忽略）", t)
                     }
@@ -189,25 +204,113 @@ class InstaFeedGuard(
         }
     }
 
+    /**
+     * 监听 InstagramMainActivity 内 SwipeNavigationContainer（左滑 DM / 右滑相机 / 滑回首页）：
+     * - 向 DM 或相机滑动超过阈值立即解除静音，确保 DM 视频与语音立刻正常出声；
+     * - 滑回中心主 Tab 面板并停止弹簧动画后立即重新同步前台静音状态，防止首页回流漏音。
+     */
+    private fun installSwipeNavigationHook(classLoader: ClassLoader) {
+        val swipeCls = XposedHelpers.findClassIfExists(HookAnchors.SWIPE_NAV_CONTAINER_CLASS, classLoader) ?: return
+        try {
+            XposedBridge.hookAllMethods(swipeCls, "onAttachedToWindow", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val v = param.thisObject as? View ?: return
+                    swipeContainerRef = WeakReference(v)
+                }
+            })
+            XposedBridge.hookAllMethods(swipeCls, "setPosition", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    try {
+                        val v = param.thisObject as? View ?: return
+                        swipeContainerRef = WeakReference(v)
+                        onSwipeContainerActivity(v, scheduleSettle = true)
+                    } catch (_: Throwable) {}
+                }
+            })
+            XposedBridge.hookAllMethods(swipeCls, "onTouchEvent", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    try {
+                        val v = param.thisObject as? View ?: return
+                        swipeContainerRef = WeakReference(v)
+                        val ev = param.args?.firstOrNull() as? MotionEvent ?: return
+                        when (ev.actionMasked) {
+                            MotionEvent.ACTION_MOVE -> onSwipeContainerActivity(v, scheduleSettle = false)
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onSwipeContainerActivity(v, scheduleSettle = true)
+                        }
+                    } catch (_: Throwable) {}
+                }
+            })
+            XposedBridge.hookAllMethods(swipeCls, "onStopNestedScroll", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    try {
+                        val v = param.thisObject as? View ?: return
+                        swipeContainerRef = WeakReference(v)
+                        onSwipeContainerActivity(v, scheduleSettle = true)
+                    } catch (_: Throwable) {}
+                }
+            })
+            XLog.i("已挂横向滑动容器 Hook: SwipeNavigationContainer（精准覆盖左滑 DM 与滑回首页）")
+        } catch (t: Throwable) {
+            XLog.d("挂载 SwipeNavigationContainer Hook 失败（已忽略）: ${t.message}")
+        }
+    }
+
+    private fun onSwipeContainerActivity(swipeView: View, scheduleSettle: Boolean) {
+        val pos = readSwipePosition(swipeView)
+        if (pos != null && abs(pos) >= SWIPE_OFF_CENTER_THRESHOLD) {
+            if (activeBlockedSurface != null || audioSilencer.muted) {
+                activeBlockedSurface = null
+                audioSilencer.setMuted(false, force = true)
+            }
+        }
+        if (scheduleSettle) {
+            mainHandler.removeCallbacks(swipeSettleSyncRunnable)
+            mainHandler.postDelayed(swipeSettleSyncRunnable, 180L)
+            mainHandler.postDelayed(swipeSettleSyncRunnable, 460L)
+        }
+    }
+
     private fun installFragmentHooks(classLoader: ClassLoader) {
         for (clazzName in HookAnchors.FRAGMENT_BASE_CLASSES) {
             val fragClass = XposedHelpers.findClassIfExists(clazzName, classLoader) ?: continue
-            for (method in HookAnchors.FRAGMENT_LIFECYCLE_METHODS) {
-                val mName = method
+
+            // 优先挂 performViewCreated / performResume（在子类整个 onViewCreated / onResume 执行完毕后触发，
+            // 此时 ExploreActionBar、MainFeedActionBar 与 RecyclerView 已完成 ViewStub 填充）；若不存在则回退到 onViewCreated / onResume。
+            val viewCreatedMethod = if (hasZeroArgMethod(fragClass, "performViewCreated")) "performViewCreated" else "onViewCreated"
+            val resumeMethod = if (hasZeroArgMethod(fragClass, "performResume")) "performResume" else "onResume"
+            val pauseMethod = if (hasZeroArgMethod(fragClass, "performPause")) "performPause" else "onPause"
+            val destroyViewMethod = if (hasZeroArgMethod(fragClass, "performDestroyView")) "performDestroyView" else "onDestroyView"
+
+            for ((methodName, eventTag) in listOf(
+                viewCreatedMethod to "viewCreated",
+                resumeMethod to "resume"
+            )) {
                 try {
-                    XposedBridge.hookAllMethods(fragClass, method, object : XC_MethodHook() {
+                    XposedBridge.hookAllMethods(fragClass, methodName, object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             try {
-                                onFragmentLifecycle(param.thisObject, mName)
+                                onFragmentLifecycle(param.thisObject, eventTag)
                             } catch (t: Throwable) {
                                 XLog.e("Fragment 回调异常（已忽略）", t)
                             }
                         }
                     })
-                    XLog.i("已挂 Fragment Hook: $clazzName#$method")
+                    XLog.i("已挂 Fragment Hook: $clazzName#$methodName")
                 } catch (t: Throwable) {
-                    XLog.e("挂载 $clazzName#$method 失败", t)
+                    XLog.e("挂载 $clazzName#$methodName 失败", t)
                 }
+            }
+
+            for (exitMethod in listOf(pauseMethod, destroyViewMethod)) {
+                try {
+                    XposedBridge.hookAllMethods(fragClass, exitMethod, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            try {
+                                onFragmentPausedOrDestroyed(param.thisObject, exitMethod == destroyViewMethod)
+                            } catch (_: Throwable) {}
+                        }
+                    })
+                } catch (_: Throwable) {}
             }
 
             try {
@@ -228,14 +331,55 @@ class InstaFeedGuard(
         }
     }
 
+    private fun onFragmentPausedOrDestroyed(fragment: Any?, isDestroyView: Boolean) {
+        if (fragment == null) return
+        val wasExcluded = synchronized(trackedExcludedFragments) {
+            if (isDestroyView) trackedExcludedFragments.remove(fragment) else fragment in trackedExcludedFragments
+        }
+        if (isDestroyView) {
+            synchronized(trackedFeedFragments) { trackedFeedFragments.remove(fragment) }
+        }
+        // 当搜索/SERP/单条帖子或单条 Reels 详情页退栈离开时，下一帧立即重新评估主界面是否回到受屏蔽的 Explore/首页/Reels
+        if (wasExcluded && isMainActivityForeground) {
+            mainHandler.post {
+                syncForegroundSurfaceAndAudio(mainActivityRef?.get(), forceAudio = true)
+            }
+        }
+    }
+
     private fun onFragmentHiddenChanged(fragment: Any?, hidden: Boolean) {
         if (fragment == null) return
+        val origName = resolveOriginalName(fragment)
+        if (InstaFeedMatcher.isShellContainerName(fragment.javaClass.name, origName)) {
+            // Instagram 底栏切换通过 hide/show 外层 IgTabHostFragment 实现，子 Fragment 不会收到 onHiddenChanged
+            if (!hidden) {
+                val changed = HostBridgeClient.refreshConfigIfNeeded()
+                applyForceLockIfRequested()
+                settleIfExpiredUnsettled()
+                val needsSync = changed || HostBridgeClient.config.configVersion != lastAppliedConfigVersion
+                if (needsSync) {
+                    refreshAllTrackedRoots(forceMuteCheck = false)
+                    bottomBarGuard.syncTracked()
+                    searchBarGuard.syncTracked()
+                }
+            }
+            syncForegroundSurfaceAndAudio(mainActivityRef?.get(), forceAudio = true)
+            mainHandler.post {
+                syncForegroundSurfaceAndAudio(mainActivityRef?.get(), forceAudio = true)
+            }
+            return
+        }
+
         val match = classifyFragment(fragment)
         when (match) {
             is InstaFeedMatcher.MatchResult.Excluded -> {
-                if (!hidden) {
+                if (!hidden && isFragmentTrulyVisibleOnCenterPanel(fragment)) {
                     activeBlockedSurface = null
                     audioSilencer.setMuted(false, force = true)
+                } else if (hidden && isMainActivityForeground) {
+                    mainHandler.post {
+                        syncForegroundSurfaceAndAudio(mainActivityRef?.get(), forceAudio = true)
+                    }
                 }
             }
             is InstaFeedMatcher.MatchResult.Feed -> {
@@ -244,7 +388,7 @@ class InstaFeedGuard(
                         activeBlockedSurface = null
                         audioSilencer.setMuted(false, force = true)
                     }
-                } else {
+                } else if (isFragmentTrulyVisibleOnCenterPanel(fragment)) {
                     activeBlockedSurface = match.surface
                     val changed = HostBridgeClient.refreshConfigIfNeeded()
                     applyForceLockIfRequested()
@@ -261,7 +405,7 @@ class InstaFeedGuard(
         }
     }
 
-    private fun onFragmentLifecycle(fragment: Any?, method: String) {
+    private fun onFragmentLifecycle(fragment: Any?, eventTag: String) {
         if (fragment == null) return
         val root = (try {
             XposedHelpers.callMethod(fragment, "getView") as? View
@@ -274,7 +418,7 @@ class InstaFeedGuard(
         applyForceLockIfRequested()
         settleIfExpiredUnsettled()
 
-        val isResume = method == "onResume"
+        val isResume = eventTag == "resume"
         val hostActivity = try {
             XposedHelpers.callMethod(fragment, "getActivity") as? Activity
         } catch (_: Throwable) {
@@ -313,17 +457,18 @@ class InstaFeedGuard(
             ancestorFeedSurface = ancestorSurface
         )
 
-        DiagnosticCollector.maybeDump(root, fragment.javaClass.name, origName, modName, parentOrigName, method, match)
+        DiagnosticCollector.maybeDump(root, fragment.javaClass.name, origName, modName, parentOrigName, eventTag, match)
 
         when (match) {
             is InstaFeedMatcher.MatchResult.Excluded -> {
-                if (isResume) {
+                synchronized(trackedExcludedFragments) { trackedExcludedFragments.add(fragment) }
+                // 仅当该页面确实在前台可见（排除右侧 layout_container_right 后台预加载的 DirectInboxFragment 或已隐藏 Tab 内的页面）才解除静音
+                if (isResume && isExcludedFragmentInForeground(fragment, root, hostActivity)) {
                     activeBlockedSurface = null
                     audioSilencer.setMuted(false, force = true)
                 }
             }
             is InstaFeedMatcher.MatchResult.FeedDescendant -> {
-                // 如 ClipsTabFragment 内嵌的 ClipsViewerFragment：不叠双层遮罩也不得解除静音；拦截态下隐藏其 SurfaceView 防视频穿透
                 val cfg = HostBridgeClient.config
                 if (cfg.masterEnabled && evaluateNow() is GateDecision.Block) {
                     hideSurfacesInTree(root, 0, match.parentSurface)
@@ -334,22 +479,207 @@ class InstaFeedGuard(
             }
             is InstaFeedMatcher.MatchResult.NonFeed -> return
             is InstaFeedMatcher.MatchResult.Feed -> {
+                synchronized(trackedFeedFragments) { trackedFeedFragments[fragment] = match.surface }
                 try {
                     root.setTag(HookAnchors.KEY_FEED_SURFACE, match.surface)
                 } catch (_: Throwable) {}
-                if (isResume && isFragmentVisibleToUser(fragment)) {
-                    activeBlockedSurface = match.surface
+                val visibleCenter = isResume && isFragmentTrulyVisibleOnCenterPanel(fragment) && isSwipeOnCenterPanel(hostActivity)
+                if (visibleCenter) {
+                    activeBlockedSurface = resolveForegroundSurface(hostActivity) ?: match.surface
                 }
                 attachKeeper(root, match.surface)
                 applyDecisionToRoot(
                     root = root,
                     surface = match.surface,
-                    isForegroundEvent = isResume && isFragmentVisibleToUser(fragment),
+                    isForegroundEvent = visibleCenter,
                     feedLabel = match.label,
                     fragName = origName ?: fragment.javaClass.name
                 )
             }
         }
+    }
+
+    private fun syncForegroundSurfaceAndAudio(activity: Activity?, forceAudio: Boolean) {
+        if (!isMainActivityForeground) {
+            activeBlockedSurface = null
+            audioSilencer.setMuted(false, force = forceAudio)
+            return
+        }
+        activeBlockedSurface = resolveForegroundSurface(activity)
+        syncAudioFocusState(force = forceAudio)
+    }
+
+    /**
+     * 基于实时状态解析当前前台是否处于受屏蔽的被动信息流：
+     * 1. 若 SwipeNavigationContainer 已滑入 DM（+1f）或相机（-1f），直接返回 null（100% 放行出声）；
+     * 2. 若底栏选中私信/个人主页/通知/创建，直接返回 null；
+     * 3. 若中心面板存在任意可见且处于 RESUMED 的受保护页面（搜索 Typeahead / SERP / 单条帖子 / DM或搜索点开的 Reels 详情等），
+     *    最高优先级返回 null；
+     * 4. 否则返回与当前底栏 Tab 匹配的可见受屏蔽页面（HOME_FEED / REELS_TAB / EXPLORE_FEED）。
+     */
+    private fun resolveForegroundSurface(
+        activity: Activity?,
+        overrideTabKind: BottomTabKind? = null
+    ): InstaFeedMatcher.FeedSurface? {
+        if (!isMainActivityForeground) return null
+        if (!isSwipeOnCenterPanel(activity)) return null
+
+        val selectedTab = overrideTabKind ?: bottomBarGuard.getSelectedTabKind(activity)
+        if (selectedTab != null && InstaBottomBarMatcher.isAlwaysUnmutedTab(selectedTab)) {
+            return null
+        }
+
+        // 检查是否有任意受保护页面正在中心面板前台显示
+        val excludedSnap = try {
+            synchronized(trackedExcludedFragments) { trackedExcludedFragments.toList() }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        for (f in excludedSnap) {
+            if (activity != null) {
+                val fAct = try { XposedHelpers.callMethod(f, "getActivity") as? Activity } catch (_: Throwable) { null }
+                if (fAct != null && fAct !== activity) continue
+            }
+            if (isFragmentTrulyVisibleOnCenterPanel(f)) {
+                return null
+            }
+        }
+
+        val preferredSurface = when (selectedTab) {
+            BottomTabKind.HOME -> InstaFeedMatcher.FeedSurface.HOME_FEED
+            BottomTabKind.REELS -> InstaFeedMatcher.FeedSurface.REELS_TAB
+            BottomTabKind.SEARCH -> InstaFeedMatcher.FeedSurface.EXPLORE_FEED
+            else -> null
+        }
+
+        val feedSnap = try {
+            synchronized(trackedFeedFragments) { trackedFeedFragments.entries.map { it.key to it.value } }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        var firstVisibleSurface: InstaFeedMatcher.FeedSurface? = null
+        for ((f, surf) in feedSnap) {
+            if (activity != null) {
+                val fAct = try { XposedHelpers.callMethod(f, "getActivity") as? Activity } catch (_: Throwable) { null }
+                if (fAct != null && fAct !== activity) continue
+            }
+            if (isFragmentTrulyVisibleOnCenterPanel(f)) {
+                if (preferredSurface == null || surf == preferredSurface) {
+                    return surf
+                }
+                if (firstVisibleSurface == null) {
+                    firstVisibleSurface = surf
+                }
+            }
+        }
+
+        if (preferredSurface != null && hasVisibleTrackedRootFor(preferredSurface)) {
+            return preferredSurface
+        }
+        return firstVisibleSurface
+    }
+
+    private fun isExcludedFragmentInForeground(fragment: Any, root: View, activity: Activity?): Boolean {
+        if (isAnyAncestorHidden(fragment)) return false
+        if (isInsideSideSwipePanel(root)) {
+            // 位于左/右侧滑面板（如 layout_container_right 的 DirectInboxFragment）：仅当侧滑面板处于激活态时算前台
+            return !isSwipeOnCenterPanel(activity)
+        }
+        return isViewVisibleOrPreAttach(root)
+    }
+
+    private fun isFragmentTrulyVisibleOnCenterPanel(fragment: Any): Boolean {
+        try {
+            if ((XposedHelpers.callMethod(fragment, "isAdded") as? Boolean) != true) return false
+            if ((XposedHelpers.callMethod(fragment, "isResumed") as? Boolean) != true) return false
+            if (isAnyAncestorHidden(fragment)) return false
+            val view = XposedHelpers.callMethod(fragment, "getView") as? View ?: return false
+            if (!isViewVisibleOrPreAttach(view)) return false
+            if (isInsideSideSwipePanel(view)) return false
+            return true
+        } catch (_: Throwable) {
+            return false
+        }
+    }
+
+    private fun isViewVisibleOrPreAttach(view: View): Boolean {
+        if (view.visibility != View.VISIBLE) return false
+        val rootAttached = try { view.rootView?.isAttachedToWindow == true } catch (_: Throwable) { false }
+        if (rootAttached) {
+            return view.isAttachedToWindow && view.isShown
+        }
+        var cur: View? = view
+        var guard = 0
+        while (cur != null && guard < 16) {
+            if (cur.visibility != View.VISIBLE) return false
+            cur = cur.parent as? View
+            guard++
+        }
+        return true
+    }
+
+    private fun isAnyAncestorHidden(fragment: Any): Boolean {
+        var cur: Any? = fragment
+        var guard = 0
+        while (cur != null && guard < 12) {
+            guard++
+            val hidden = try {
+                (XposedHelpers.callMethod(cur, "isHidden") as? Boolean) == true
+            } catch (_: Throwable) {
+                false
+            }
+            if (hidden) return true
+            cur = parentFragmentOf(cur)
+        }
+        return false
+    }
+
+    private fun isInsideSideSwipePanel(view: View): Boolean {
+        var cur: Any? = view
+        var guard = 0
+        while (cur is View && guard < 18) {
+            guard++
+            when (entryNameOf(cur)) {
+                "layout_container_right", "layout_container_left", "bottom_sheet_camera_container" -> return true
+                "layout_container_main_panel", "layout_container_main" -> return false
+            }
+            cur = cur.parent
+        }
+        return false
+    }
+
+    private fun isSwipeOnCenterPanel(activity: Activity? = null): Boolean {
+        val container = swipeContainerRef?.get()?.takeIf { it.isAttachedToWindow }
+            ?: activity?.let { findSwipeContainerInActivity(it) }
+            ?: return true
+        val pos = readSwipePosition(container) ?: return true
+        return abs(pos) < SWIPE_OFF_CENTER_THRESHOLD
+    }
+
+    private fun findSwipeContainerInActivity(activity: Activity): View? {
+        val decor = try { activity.window?.decorView as? ViewGroup } catch (_: Throwable) { null } ?: return null
+        val found = findViewByEntryName(decor, "swipe_navigation_container", 0)
+        if (found != null) swipeContainerRef = WeakReference(found)
+        return found
+    }
+
+    private fun findViewByEntryName(vg: ViewGroup, target: String, depth: Int): View? {
+        if (depth > 8) return null
+        for (i in 0 until vg.childCount) {
+            val c = vg.getChildAt(i) ?: continue
+            if (entryNameOf(c) == target) return c
+            if (c is ViewGroup) {
+                val hit = findViewByEntryName(c, target, depth + 1)
+                if (hit != null) return hit
+            }
+        }
+        return null
+    }
+
+    private fun readSwipePosition(container: View): Float? = try {
+        XposedHelpers.callMethod(container, "getPosition") as? Float
+    } catch (_: Throwable) {
+        null
     }
 
     private fun applyDecisionToRoot(
@@ -408,12 +738,16 @@ class InstaFeedGuard(
             audioSilencer.setMuted(false, force = force)
             return
         }
+        val act = mainActivityRef?.get()
+        if (!isSwipeOnCenterPanel(act)) {
+            audioSilencer.setMuted(false, force = force)
+            return
+        }
         val surface = activeBlockedSurface
         if (surface == null) {
             audioSilencer.setMuted(false, force = force)
             return
         }
-        val act = mainActivityRef?.get()
         val selectedTab = bottomBarGuard.getSelectedTabKind(act)
         if (selectedTab != null && InstaBottomBarMatcher.isAlwaysUnmutedTab(selectedTab)) {
             audioSilencer.setMuted(false, force = force)
@@ -430,7 +764,7 @@ class InstaFeedGuard(
 
     private fun hasVisibleTrackedRootFor(surface: InstaFeedMatcher.FeedSurface): Boolean {
         for (r in snapshotRoots()) {
-            if (r.getTag(HookAnchors.KEY_FEED_SURFACE) == surface && r.isAttachedToWindow && r.isShown) {
+            if (r.getTag(HookAnchors.KEY_FEED_SURFACE) == surface && isViewVisibleOrPreAttach(r)) {
                 return true
             }
         }
@@ -684,7 +1018,6 @@ class InstaFeedGuard(
                         is GateDecision.Block -> {
                             hideHostContent(root, host, surface)
                             overlayRenderer.ensureOverlay(root, surface, cfg, decision)
-                            // 仅当前台焦点确实是该被屏蔽页面时才同步静音，绝不让 ViewPager2 后台预加载页面误静音 DM / 搜索视频
                             if (activeBlockedSurface == surface && isMainActivityForeground && root.hasWindowFocus()) {
                                 syncAudioFocusState(force = false)
                             }
@@ -710,8 +1043,9 @@ class InstaFeedGuard(
     /**
      * 安全隐藏目标推荐流内容：
      * - 绝对不隐藏 ExploreActionBar / SearchEditText（发现页顶部搜索框）、MainFeedActionBar（首页顶栏通知与私信入口）与底栏；
+     * - 若首页受保护顶栏容器（@id/action_bar_LinearLayout）内嵌悬浮快拍栏 @id/overlay_stories_tray_container，仅屏蔽该悬浮快拍栏防止穿透遮罩；
      * - 仅隐藏当前为 VISIBLE 的信息流子视图与 SurfaceView/TextureView 并标记 KEY_HIDDEN_BY_MODULE；
-     * - 临时关闭 SwipeRefreshLayout / RefreshableContainer 下拉刷新，防止在遮罩上下拉出刷新圈。
+     * - 递归两层临时关闭 SwipeRefreshLayout / RefreshableContainer 下拉刷新，防止在遮罩上下拉出刷新圈。
      */
     private fun hideHostContent(root: ViewGroup, host: ViewGroup, surface: InstaFeedMatcher.FeedSurface) {
         val hideMode = if (host is LinearLayout) View.GONE else View.INVISIBLE
@@ -720,21 +1054,27 @@ class InstaFeedGuard(
             if (child.tag == HookAnchors.OVERLAY_TAG) continue
             if (isProtectedChrome(child, surface)) {
                 restoreMarkedViewsInTree(child, 0)
+                if (surface == InstaFeedMatcher.FeedSurface.HOME_FEED) {
+                    hideHomeActionBarOverlays(child, 0)
+                }
                 continue
             }
             if (child.visibility == View.VISIBLE) {
                 child.setTag(HookAnchors.KEY_HIDDEN_BY_MODULE, true)
                 child.visibility = hideMode
             }
-            maybeDisableRefreshLayout(child)
+            maybeDisableRefreshLayout(child, 0)
         }
         if (host !== root) {
-            maybeDisableRefreshLayout(root)
+            maybeDisableRefreshLayout(root, 0)
             for (i in 0 until root.childCount) {
                 val child = root.getChildAt(i) ?: continue
                 if (child === host || child.tag == HookAnchors.OVERLAY_TAG) continue
                 if (isProtectedChrome(child, surface)) {
                     restoreMarkedViewsInTree(child, 0)
+                    if (surface == InstaFeedMatcher.FeedSurface.HOME_FEED) {
+                        hideHomeActionBarOverlays(child, 0)
+                    }
                     continue
                 }
                 if (child.visibility == View.VISIBLE) {
@@ -744,6 +1084,26 @@ class InstaFeedGuard(
             }
         }
         hideSurfacesInTree(root, 0, surface)
+    }
+
+    /** 隐藏 @id/action_bar_LinearLayout 中可能附带的悬浮快拍条 @id/overlay_stories_tray_container，保留 MainFeedActionBar。 */
+    private fun hideHomeActionBarOverlays(v: View, depth: Int) {
+        if (depth > 4) return
+        if (entryNameOf(v) == "overlay_stories_tray_container") {
+            if (v.visibility == View.VISIBLE) {
+                try {
+                    v.setTag(HookAnchors.KEY_HIDDEN_BY_MODULE, true)
+                    v.visibility = View.GONE
+                } catch (_: Throwable) {}
+            }
+            return
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i) ?: continue
+                hideHomeActionBarOverlays(c, depth + 1)
+            }
+        }
     }
 
     private fun restoreHostContent(root: ViewGroup, host: ViewGroup) {
@@ -807,7 +1167,6 @@ class InstaFeedGuard(
     private fun findTopProtectedBar(root: ViewGroup, surface: InstaFeedMatcher.FeedSurface): View? {
         if (surface == InstaFeedMatcher.FeedSurface.REELS_TAB) return null
         findTopBarInSubtree(root, surface, 0)?.let { return it }
-        // 若顶栏挂载在 Activity 外层容器（如 @id/action_bar_container 或 @id/main_feed_action_bar_container）
         val decor = try { mainActivityRef?.get()?.window?.decorView as? ViewGroup } catch (_: Throwable) { null }
             ?: return null
         val screenH = decor.resources.displayMetrics.heightPixels
@@ -815,7 +1174,6 @@ class InstaFeedGuard(
         if (found.visibility != View.VISIBLE || found.height <= 0) return null
         val loc = IntArray(2)
         found.getLocationOnScreen(loc)
-        // 只采信真正位于屏幕上部的可见顶栏
         return if (loc[1] + found.height <= screenH / 3) found else null
     }
 
@@ -849,7 +1207,8 @@ class InstaFeedGuard(
         return null
     }
 
-    private fun maybeDisableRefreshLayout(v: View) {
+    private fun maybeDisableRefreshLayout(v: View, depth: Int) {
+        if (depth > 2 || v.tag == HookAnchors.OVERLAY_TAG) return
         val cn = v.javaClass.name.lowercase()
         val id = entryNameOf(v)?.lowercase().orEmpty()
         if ((cn.contains("swiperefresh") || cn.contains("refreshlayout") || id.contains("refreshable_container")) && v.isEnabled) {
@@ -857,6 +1216,12 @@ class InstaFeedGuard(
                 v.setTag(HookAnchors.KEY_DISABLED_REFRESH, true)
                 v.isEnabled = false
             } catch (_: Throwable) {}
+        }
+        if (v is ViewGroup && depth < 2) {
+            for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i) ?: continue
+                maybeDisableRefreshLayout(c, depth + 1)
+            }
         }
     }
 
@@ -964,11 +1329,10 @@ class InstaFeedGuard(
         return null
     }
 
-    private fun isFragmentVisibleToUser(fragment: Any): Boolean = try {
-        val hidden = (XposedHelpers.callMethod(fragment, "isHidden") as? Boolean) == true
-        !hidden
+    private fun hasZeroArgMethod(cls: Class<*>, name: String): Boolean = try {
+        cls.declaredMethods.any { it.name == name && it.parameterTypes.isEmpty() }
     } catch (_: Throwable) {
-        true
+        false
     }
 
     private fun entryNameOf(view: View): String? {
@@ -993,5 +1357,9 @@ class InstaFeedGuard(
 
     private fun toast(context: Context, msg: String) {
         try { Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() } catch (_: Throwable) {}
+    }
+
+    companion object {
+        private const val SWIPE_OFF_CENTER_THRESHOLD = 0.22f
     }
 }

@@ -444,11 +444,11 @@ class InstaOverlayRenderer(
 
         val hostLp = buildOverlayLayoutParams(host)
         host.addView(overlay, hostLp)
-        applySafeInsets(overlay, root, host, surface, d)
         maintainOverlayZOrder(host, root, overlay, surface)
+        applySafeInsets(overlay, root, host, surface, d)
         overlay.post {
-            applySafeInsets(overlay, root, host, surface, d)
             maintainOverlayZOrder(host, root, overlay, surface)
+            applySafeInsets(overlay, root, host, surface, d)
         }
         root.setTag(HookAnchors.KEY_OVERLAY_REF, overlay)
         root.setTag(HookAnchors.KEY_OVERLAY_VERSION, config.configVersion)
@@ -469,7 +469,11 @@ class InstaOverlayRenderer(
     }
 
     /**
-     * 维护安全 Z-order：先将遮罩置于被隐藏的内容之上，再确保 ExploreActionBar / MainFeedActionBar 始终位于遮罩之上。
+     * 维护安全 Z-order 并避免循环触发布局：
+     * - 当 host 内存在受保护顶栏（ExploreActionBar / MainFeedActionBar 所在直接子容器）时，
+     *   仅在顺序不满足 [..., overlay, protectedDirectChild] 时才调用 bringToFront()，彻底杜绝 OnGlobalLayoutListener 死循环；
+     * - 同时若用户放风期间下滑导致 ExploreActionBar / MainFeedActionBar 产生了负向 translationY，锁屏时自动归零，
+     *   确保搜索框与顶栏通知/私信图标 100% 露出可点。
      */
     private fun maintainOverlayZOrder(
         host: ViewGroup,
@@ -478,23 +482,50 @@ class InstaOverlayRenderer(
         surface: InstaFeedMatcher.FeedSurface
     ) {
         try {
-            if (host.childCount > 0 && host.getChildAt(host.childCount - 1) !== overlay) {
-                overlay.bringToFront()
-            }
+            val count = host.childCount
+            if (count <= 0) return
+
+            var protectedDirectChild: View? = null
             if (surface == InstaFeedMatcher.FeedSurface.EXPLORE_FEED || surface == InstaFeedMatcher.FeedSurface.HOME_FEED) {
                 val topBar = findTopProtectedBar(root, surface)
-                if (topBar != null && topBar !== overlay && isDescendantOf(topBar, host)) {
-                    // 将包含顶栏的直接子容器置顶，100% 保证触摸事件优先命中搜索框与通知/私信栏
-                    var directChild: View = topBar
-                    while (directChild.parent is View && directChild.parent !== host) {
-                        directChild = directChild.parent as View
-                    }
-                    if (directChild.parent === host && directChild !== overlay) {
-                        directChild.bringToFront()
+                if (topBar != null && topBar !== overlay) {
+                    restoreScrolledTopBarIfNeeded(topBar)
+                    if (isDescendantOf(topBar, host)) {
+                        var directChild: View = topBar
+                        while (directChild.parent is View && directChild.parent !== host) {
+                            directChild = directChild.parent as View
+                        }
+                        if (directChild.parent === host && directChild !== overlay) {
+                            restoreScrolledTopBarIfNeeded(directChild)
+                            protectedDirectChild = directChild
+                        }
                     }
                 }
             }
+
+            if (protectedDirectChild != null) {
+                val alreadyOrdered = count >= 2 &&
+                    host.getChildAt(count - 1) === protectedDirectChild &&
+                    host.getChildAt(count - 2) === overlay
+                if (!alreadyOrdered) {
+                    overlay.bringToFront()
+                    protectedDirectChild.bringToFront()
+                }
+            } else {
+                if (host.getChildAt(count - 1) !== overlay) {
+                    overlay.bringToFront()
+                }
+            }
         } catch (_: Throwable) {}
+    }
+
+    private fun restoreScrolledTopBarIfNeeded(bar: View) {
+        if (bar.translationY != 0f) {
+            bar.translationY = 0f
+        }
+        if (bar.alpha < 0.99f) {
+            bar.alpha = 1f
+        }
     }
 
     /**
@@ -1208,7 +1239,9 @@ class InstaOverlayRenderer(
     private fun syncForceDarkPolicy(view: View, isDarkPalette: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
-                view.isForceDarkAllowed = !isDarkPalette
+                // 遮罩已按 Instagram 原生 igds_dark_mode 精准提供极简纸白与 AMOLED 纯黑两套配色，
+                // 始终关闭系统 Force Dark 防止 MIUI / HyperOS 在浅色模式下错误反色遮罩。
+                view.isForceDarkAllowed = false
             } catch (_: Throwable) {}
         }
     }

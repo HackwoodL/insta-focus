@@ -16,6 +16,7 @@ object HookAnchors {
     )
 
     const val MAIN_ACTIVITY_CLASS = "com.instagram.mainactivity.InstagramMainActivity"
+    const val SWIPE_NAV_CONTAINER_CLASS = "com.instagram.ui.swipenavigation.container.SwipeNavigationContainer"
     const val EXPLORE_ACTION_BAR_CLASS = "com.instagram.discovery.actionbar.ExploreActionBar"
     const val ANIMATED_HINTS_LAYOUT_CLASS = "com.instagram.ui.widget.edittext.AnimatedHintsTextLayout"
     const val SEARCH_EDIT_TEXT_CLASS = "com.instagram.ui.widget.searchedittext.SearchEditText"
@@ -35,6 +36,7 @@ object HookAnchors {
     const val KEY_STORIES_RV_WATCHED = 0x5EED_000B
     const val KEY_SEARCH_ORIGINAL_HINTS = 0x5EED_000C
     const val KEY_SEARCH_CLEANED = 0x5EED_000D
+    const val KEY_STORIES_ACTIVE = 0x5EED_000E
 
     const val MAX_TREE_DEPTH = 14
 }

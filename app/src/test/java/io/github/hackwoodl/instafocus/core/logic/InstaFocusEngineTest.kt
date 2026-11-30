@@ -253,6 +253,9 @@ class InstaFocusEngineTest {
         assertFalse(InstaFeedMatcher.isMainHostActivityName("com.instagram.direct.share.handler.DirectShareHandlerActivity"))
 
         // Shell containers must never be overlaid directly
+        assertTrue(InstaFeedMatcher.isShellContainerName("X.04Zy", originalName = "IgTabHostFragment"))
+        assertTrue(InstaFeedMatcher.isShellContainerName("X.0c0v", originalName = "MainFeedFeedSwitcherHostFragment"))
+        assertFalse(InstaFeedMatcher.isShellContainerName("X.06HA", originalName = "MainFeedFragment"))
         assertEquals(
             InstaFeedMatcher.MatchResult.NonFeed,
             InstaFeedMatcher.classify("X.04Zy", originalName = "IgTabHostFragment")
@@ -340,7 +343,7 @@ class InstaFocusEngineTest {
             InstaFeedMatcher.classify("X.0D1W", originalName = "ForYouSerpGridFragment", moduleName = "serp_for_you")
         )
 
-        // Direct Messages (DM), Profile, Notifications, Single Post Detail MUST be Excluded
+        // Direct Messages (DM), disappearing DM videos, Profile, Notifications, Comments, Single Post Detail MUST be Excluded
         assertEquals(
             InstaFeedMatcher.MatchResult.Excluded,
             InstaFeedMatcher.classify("X.01Mn", originalName = "DirectInboxFragment", moduleName = "direct_inbox")
@@ -348,6 +351,22 @@ class InstaFocusEngineTest {
         assertEquals(
             InstaFeedMatcher.MatchResult.Excluded,
             InstaFeedMatcher.classify("X.07B5", originalName = "DirectThreadFragment", moduleName = "direct_thread")
+        )
+        assertEquals(
+            InstaFeedMatcher.MatchResult.Excluded,
+            InstaFeedMatcher.classify("X.09AA", originalName = "DirectVisualMessageViewerFragment", moduleName = "direct_story_playback")
+        )
+        assertEquals(
+            InstaFeedMatcher.MatchResult.Excluded,
+            InstaFeedMatcher.classify("X.09AB", originalName = "DirectThreadSharedMediaFragment", moduleName = "direct_thread_info")
+        )
+        assertEquals(
+            InstaFeedMatcher.MatchResult.Excluded,
+            InstaFeedMatcher.classify("X.09AC", originalName = "CommentListBottomsheetFragment", moduleName = "comments_v2")
+        )
+        assertEquals(
+            InstaFeedMatcher.MatchResult.Excluded,
+            InstaFeedMatcher.classify("X.09AD", originalName = "SearchFragment", moduleName = "search")
         )
         assertEquals(
             InstaFeedMatcher.MatchResult.Excluded,
@@ -364,6 +383,14 @@ class InstaFocusEngineTest {
         assertEquals(
             InstaFeedMatcher.MatchResult.Excluded,
             InstaFeedMatcher.classify("instagram.features.feed.contextualfeed.ContextualFeedFragment", moduleName = "feed_contextual_direct")
+        )
+        assertEquals(
+            InstaFeedMatcher.MatchResult.Feed(InstaFeedMatcher.FeedSurface.HOME_FEED, "首页"),
+            InstaFeedMatcher.classify("X.06HA", originalName = "MainFeedFragment", moduleName = "feed_timeline_following")
+        )
+        assertEquals(
+            InstaFeedMatcher.MatchResult.Feed(InstaFeedMatcher.FeedSurface.REELS_TAB, "Reels"),
+            InstaFeedMatcher.classify("X.0AHG", originalName = "ClipsViewerFragment", moduleName = "clips_viewer_clips_tab_homecoming")
         )
     }
 
