@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Instagram 自律</string>
+    <string name="xposed_description">自适应深浅色极简遮罩与静音屏蔽 Instagram 首页信息流、Reels 短视频与发现页推荐瀑布流，完整保留主动搜索、私信、个人主页、通知与单个帖子或 Reels 详情页；支持限时放风、强制冷静期与 Material 3 自律面板。</string>
+</resources>
