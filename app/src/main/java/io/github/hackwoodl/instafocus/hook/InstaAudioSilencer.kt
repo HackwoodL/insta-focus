@@ -3,7 +3,6 @@ package io.github.hackwoodl.instafocus.hook
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
-import android.os.Build
 import android.os.SystemClock
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -62,17 +61,15 @@ class InstaAudioSilencer {
                 }
             })
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                try {
-                    XposedBridge.hookAllMethods(AudioTrack.Builder::class.java, "build", object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            val t = param.result as? AudioTrack ?: return
-                            synchronized(audioTracks) { audioTracks.putIfAbsent(t, 1f) }
-                            if (muted) applyTrackVolume(t, 0f)
-                        }
-                    })
-                } catch (_: Throwable) {}
-            }
+            try {
+                XposedBridge.hookAllMethods(AudioTrack.Builder::class.java, "build", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val t = param.result as? AudioTrack ?: return
+                        synchronized(audioTracks) { audioTracks.putIfAbsent(t, 1f) }
+                        if (muted) applyTrackVolume(t, 0f)
+                    }
+                })
+            } catch (_: Throwable) {}
 
             XposedBridge.hookAllMethods(AudioTrack::class.java, "play", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {

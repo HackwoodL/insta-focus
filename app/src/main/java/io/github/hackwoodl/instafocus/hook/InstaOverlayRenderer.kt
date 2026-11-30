@@ -29,6 +29,7 @@ import io.github.hackwoodl.instafocus.core.logic.TimeFormatter
 import io.github.hackwoodl.instafocus.core.model.BlockReason
 import io.github.hackwoodl.instafocus.core.model.GateDecision
 import io.github.hackwoodl.instafocus.core.model.ModuleConfig
+import java.util.Locale
 
 /**
  * Instagram 宿主进程内的 Material 3 零依赖自适应遮罩渲染器。
@@ -950,7 +951,7 @@ class InstaOverlayRenderer(
 
         val customEdit = EditText(act).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
-            setText(selectedMinutes.toString())
+            setText(String.format(Locale.US, "%d", selectedMinutes))
             setSelection(text.length)
             setTextColor(palette.title)
             setHintTextColor(palette.caption)
@@ -994,7 +995,7 @@ class InstaOverlayRenderer(
                 setOnClickListener {
                     if (mins == null) {
                         customMode = true
-                        customEdit.setText(selectedMinutes.toString())
+                        customEdit.setText(String.format(Locale.US, "%d", selectedMinutes))
                         customEdit.setSelection(customEdit.text.length)
                     } else if (mins <= allowedMax) {
                         customMode = false
@@ -1025,7 +1026,7 @@ class InstaOverlayRenderer(
                 val cur = customEdit.text?.toString()?.trim()?.toIntOrNull() ?: selectedMinutes
                 val next = (cur + delta).coerceIn(1, allowedMax)
                 selectedMinutes = next
-                customEdit.setText(next.toString())
+                customEdit.setText(String.format(Locale.US, "%d", next))
                 customEdit.setSelection(customEdit.text.length)
             }
         }

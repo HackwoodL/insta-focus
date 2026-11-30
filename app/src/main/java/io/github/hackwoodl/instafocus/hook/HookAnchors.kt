@@ -10,11 +10,6 @@ object HookAnchors {
         "androidx.fragment.app.Fragment"
     )
 
-    val FRAGMENT_LIFECYCLE_METHODS = listOf(
-        "onViewCreated",
-        "onResume"
-    )
-
     const val MAIN_ACTIVITY_CLASS = "com.instagram.mainactivity.InstagramMainActivity"
     const val SWIPE_NAV_CONTAINER_CLASS = "com.instagram.ui.swipenavigation.container.SwipeNavigationContainer"
     const val EXPLORE_ACTION_BAR_CLASS = "com.instagram.discovery.actionbar.ExploreActionBar"

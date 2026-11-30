@@ -176,6 +176,7 @@ fun HomeTab(
                                 }
                             )
                         }
+                        Spacer(Modifier.width(12.dp))
                         Switch(
                             checked = config.masterEnabled,
                             onCheckedChange = onToggleMaster

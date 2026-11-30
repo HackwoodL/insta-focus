@@ -2,6 +2,7 @@ package io.github.hackwoodl.instafocus.hook
 
 import android.content.Context
 import android.content.res.Resources
+import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
@@ -215,7 +216,12 @@ object HostBridgeClient {
             val pm = ctx.packageManager
             val pInfo = pm.getPackageInfo(ctx.packageName, 0)
             val verName = pInfo.versionName ?: ""
-            val verCode = pInfo.longVersionCode
+            val verCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pInfo.versionCode.toLong()
+            }
             val extras = Bundle().apply {
                 putString(BridgeContract.KEY_HOST_VERSION_NAME, verName)
                 putLong(BridgeContract.KEY_HOST_VERSION_CODE, verCode)

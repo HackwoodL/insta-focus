@@ -8,6 +8,7 @@ import io.github.hackwoodl.instafocus.core.model.FloatingPillMode
 import io.github.hackwoodl.instafocus.core.model.GateDecision
 import io.github.hackwoodl.instafocus.core.model.ModuleConfig
 import io.github.hackwoodl.instafocus.core.model.TimerSnapshot
+import io.github.hackwoodl.instafocus.hook.InstaFeedGuard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -456,6 +457,23 @@ class InstaFocusEngineTest {
         assertTrue(InstaSearchHintPolicy.isExploreSearchHintViewId("action_bar_search_hints_text_layout"))
         assertTrue(InstaSearchHintPolicy.isExploreSearchHintViewId("action_bar_search_edit_text"))
         assertFalse(InstaSearchHintPolicy.isExploreSearchHintViewId("reply_bar_edittext"))
+    }
+
+    @Test
+    fun swipeTransitionRangeDetectsMidFlightAndStopsWhenSettled() {
+        assertFalse(InstaFeedGuard.isSwipeInTransition(0f))
+        assertFalse(InstaFeedGuard.isSwipeInTransition(0.01f))
+        assertFalse(InstaFeedGuard.isSwipeInTransition(-0.01f))
+        assertTrue(InstaFeedGuard.isSwipeInTransition(0.02f))
+        assertTrue(InstaFeedGuard.isSwipeInTransition(0.5f))
+        assertTrue(InstaFeedGuard.isSwipeInTransition(-0.5f))
+        assertTrue(InstaFeedGuard.isSwipeInTransition(0.98f))
+        assertTrue(InstaFeedGuard.isSwipeInTransition(-0.98f))
+        assertFalse(InstaFeedGuard.isSwipeInTransition(0.99f))
+        assertFalse(InstaFeedGuard.isSwipeInTransition(1.0f))
+        assertFalse(InstaFeedGuard.isSwipeInTransition(-1.0f))
+        assertFalse(InstaFeedGuard.isSwipeInTransition(1.05f))
+        assertFalse(InstaFeedGuard.isSwipeInTransition(Float.NaN))
     }
 
     @Test
