@@ -4,6 +4,12 @@
 
 An LSPosed / Xposed self-discipline module for Instagram (`com.instagram.android`). Blocks passive scrolling across the Home feed, Reels tab, and Explore recommendation grid while keeping active Search and results, Direct Messages, Profile, Notifications, and single posts or Reels opened from DMs or Search working normally.
 
+<p align="center">
+  <img src="docs/screenshots/shield-explore-en.png" width="240" alt="Daylight paper-white Explore shield keeping the search bar usable" />
+  &nbsp;&nbsp;
+  <img src="docs/screenshots/shield-dark-en.png" width="240" alt="AMOLED pure-black Home shield in cooldown lock" />
+</p>
+
 ## Features
 
 - **Three Passive Feeds Shielded**: Locally hides the Home feed, Reels tab stream, and the Explore waterfall grid below the search bar. The Explore search bar and search results stay fully usable, with rotating search prompts cleaned by default.
@@ -29,6 +35,6 @@ Requires JDK 17+ and Android SDK (API 35):
 
 ## Notes & License
 
-- Supports Android 8.1 to 17 and LSPosed v1.9 to v2.x, built against Instagram `457.0.0.55.73`.
+- Supports Android 8.1 to 17 and LSPosed v1.9 to v2.x; verified on Instagram `457.0.0.55.73`.
 - Unofficial third-party open-source project unaffiliated with Instagram or Meta. Local UI shield and audio mute only, zero network access or telemetry, for personal digital wellbeing.
 - Licensed under [GPL-3.0](LICENSE).
