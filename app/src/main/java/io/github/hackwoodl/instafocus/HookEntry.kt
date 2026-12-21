@@ -4,6 +4,7 @@ import android.os.Process
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import io.github.hackwoodl.instafocus.core.model.ModuleConfig
+import io.github.hackwoodl.instafocus.hook.HostBridgeClient
 import io.github.hackwoodl.instafocus.hook.InstaAudioSilencer
 import io.github.hackwoodl.instafocus.hook.InstaBottomBarGuard
 import io.github.hackwoodl.instafocus.hook.InstaFeedGuard
@@ -27,6 +28,8 @@ class HookEntry : IXposedHookLoadPackage {
         }
 
         try {
+            // 优先通过 LSPosed XSharedPreferences 预加载配置并立即应用日志策略（零 IPC、零自启动）
+            HostBridgeClient.preloadConfig()
             XLog.i("InstaFocus v${BuildConfig.VERSION_NAME} 注入 Instagram 主进程 pid=${Process.myPid()}")
             val silencer = InstaAudioSilencer()
             silencer.install()

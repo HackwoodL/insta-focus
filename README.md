@@ -17,7 +17,7 @@ An LSPosed / Xposed self-discipline module for Instagram (`com.instagram.android
 - **Adaptive Light / Dark Shield**: Follows Instagram light paper-white and dark AMOLED black themes automatically, or locks to pure black all day in Rules.
 - **Timed Breaks / Permanent Block**: Default 15 min break (5 / 10 / 15 min or custom up to 30 min) followed by a 2h mandatory cooldown with one-tap early lock, or enable Permanent Block Mode to remove break access completely.
 - **Optional Limits & Cleanup**: Daily quota cap, scheduled curfew, and optional toggles to hide the bottom Reels tab, bottom `+` Create button, and Home Stories tray (all off by default).
-- **Zero-Restart Sync**: Material 3 interface with EN/ZH switching and instant live hot-sync over local Binder IPC.
+- **Zero-Autostart Sync & Configurable Logging**: Material 3 interface with EN/ZH switching, live config sync via LSPosed `XSharedPreferences` (no autostart permission needed), and configurable logging policy (Off / Errors only / Verbose with entry cap).
 
 ## Usage
 

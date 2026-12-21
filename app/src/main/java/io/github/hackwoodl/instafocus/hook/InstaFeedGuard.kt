@@ -203,6 +203,7 @@ class InstaFeedGuard(
                         mainActivityRef = WeakReference(act)
                         // 单一统一热同步入口：切回 InstagramMainActivity 立刻同步全部配置
                         HostBridgeClient.refreshConfigIfNeeded(bypassThrottle = true)
+                        HostBridgeClient.reportHeartbeatIfNeeded()
                         applyForceLockIfRequested()
                         settleIfExpiredUnsettled()
                         bottomBarGuard.syncForActivity(act)
